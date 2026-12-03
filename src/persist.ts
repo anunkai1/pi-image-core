@@ -119,7 +119,7 @@ export async function uploadStorageUsageBytes(outputDir: string): Promise<number
 }
 
 /** Atomically claim capacity before decoding, without a stale-lock recovery race. */
-async function withUploadStorageQuota<T>(
+export async function withUploadStorageQuota<T>(
 	outputDir: string,
 	requiredBytes: number,
 	operation: () => Promise<T>,

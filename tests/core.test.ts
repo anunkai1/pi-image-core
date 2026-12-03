@@ -273,3 +273,17 @@ describe("format helpers", () => {
 		expect(extFromOutputFormat("weird", "png")).toBe("png");
 	});
 });
+
+describe("withUploadStorageQuota (shared export)", () => {
+	it("is exported from the package entry and runs the operation outside ACB", async () => {
+		const mod = await import("../src/index.js");
+		expect(typeof mod.withUploadStorageQuota).toBe("function");
+		const prev = process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES;
+		delete process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES;
+		try {
+			expect(await mod.withUploadStorageQuota("/nonexistent", 10, async () => "ok")).toBe("ok");
+		} finally {
+			if (prev !== undefined) process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES = prev;
+		}
+	});
+});
