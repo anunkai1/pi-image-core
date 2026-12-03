@@ -19,6 +19,7 @@
  * FIRST slash, so they handle this correctly.
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -68,9 +69,14 @@ export function persistImageModelOverride(modelId: string | null): void {
 		rmSync(file, { force: true });
 		return;
 	}
-	const tmp = `${file}.tmp`;
-	writeFileSync(tmp, `${modelId}\n`, "utf8");
-	renameSync(tmp, file);
+	// Unique per write: sessions in different processes may persist at once.
+	const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tmp, `${modelId}\n`, "utf8");
+		renameSync(tmp, file);
+	} finally {
+		rmSync(tmp, { force: true });
+	}
 }
 
 /**

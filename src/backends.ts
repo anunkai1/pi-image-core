@@ -12,11 +12,11 @@
  *     existed (the stated reason was "no fragile cross-extension import" —
  *     this package IS that import).
  *
- * Each wrapper reads its own `*_TIMEOUT_MS` / `*_MAX_RETRIES` env vars, so
- * the per-backend knobs keep working unchanged.
+ * Each wrapper reads its own `*_TIMEOUT_MS` / `*_MAX_RETRIES` env vars (the
+ * retry count at call time; `0` means no retries). See retry.ts for the policy.
  */
 
-import { callImageApi } from "./retry.js";
+import { callImageApi, retriesFromEnv, veniceKeyPoolActive } from "./retry.js";
 import type { OpenAICodexAuth } from "./auth.js";
 
 // ── Venice ─────────────────────────────────────────────────────────
@@ -34,11 +34,13 @@ export interface VeniceImageResponse {
  *  (VENICE_IMAGE_MAX_RETRIES, default 2). */
 export const VENICE_REQUEST_TIMEOUT_MS =
 	Number.parseInt(process.env.VENICE_IMAGE_TIMEOUT_MS ?? "", 10) || 120_000;
-export const VENICE_MAX_RETRIES =
-	Math.max(0, Number.parseInt(process.env.VENICE_IMAGE_MAX_RETRIES ?? "", 10) || 2);
+/** Import-time snapshot, kept for re-exports; calls read `VENICE_IMAGE_MAX_RETRIES` live. */
+export const VENICE_MAX_RETRIES = retriesFromEnv("VENICE_IMAGE_MAX_RETRIES");
 
-/** POST one image-generation request to Venice. Retries 429 + 5xx with
- *  exponential backoff; network errors and caller aborts surface immediately. */
+/** POST one image-generation request to Venice. Retries 429/503 with
+ *  exponential backoff (never ambiguous 500/502/504: paid, non-idempotent);
+ *  none when ACB's venice-key-pool already failed over across all keys.
+ *  Network errors and caller aborts surface immediately. */
 export async function callVeniceImage(
 	apiKey: string,
 	body: Record<string, unknown>,
@@ -50,7 +52,7 @@ export async function callVeniceImage(
 		body,
 		signal,
 		timeoutMs: VENICE_REQUEST_TIMEOUT_MS,
-		maxRetries: VENICE_MAX_RETRIES,
+		maxRetries: veniceKeyPoolActive() ? 0 : retriesFromEnv("VENICE_IMAGE_MAX_RETRIES"),
 		label: "Venice image",
 		extractError: (parsedBody, status) =>
 			`Venice image API ${status}: ${stringifyErrorBody(parsedBody).slice(0, 500)}`,
@@ -82,11 +84,11 @@ export interface OpenRouterImageResponse {
 /** Per-request timeout (OPENROUTER_IMAGE_TIMEOUT_MS, default 180s) + retries. */
 export const OPENROUTER_REQUEST_TIMEOUT_MS =
 	Number.parseInt(process.env.OPENROUTER_IMAGE_TIMEOUT_MS ?? "", 10) || 180_000;
-export const OPENROUTER_MAX_RETRIES =
-	Math.max(0, Number.parseInt(process.env.OPENROUTER_IMAGE_MAX_RETRIES ?? "", 10) || 2);
+/** Import-time snapshot, kept for re-exports; calls read `OPENROUTER_IMAGE_MAX_RETRIES` live. */
+export const OPENROUTER_MAX_RETRIES = retriesFromEnv("OPENROUTER_IMAGE_MAX_RETRIES");
 
 /** POST one image-generation request to OpenRouter's dedicated /images
- *  endpoint. Retries 429 + 5xx. OpenRouter emits a few different error body
+ *  endpoint. Retries 429/503 only. OpenRouter emits a few different error body
  *  shapes; extractOpenRouterError pulls a single human-readable message from
  *  any of them. */
 export async function callOpenRouterImage(
@@ -100,7 +102,7 @@ export async function callOpenRouterImage(
 		body,
 		signal,
 		timeoutMs: OPENROUTER_REQUEST_TIMEOUT_MS,
-		maxRetries: OPENROUTER_MAX_RETRIES,
+		maxRetries: retriesFromEnv("OPENROUTER_IMAGE_MAX_RETRIES"),
 		label: "OpenRouter image",
 		extractError: (parsedBody, status) => extractOpenRouterError(parsedBody, status),
 	});
@@ -145,11 +147,11 @@ export interface OpenAICodexImageResponse {
 /** Per-request timeout (OPENAI_CODEX_IMAGE_TIMEOUT_MS, default 180s) + retries. */
 export const OPENAI_CODEX_REQUEST_TIMEOUT_MS =
 	Number.parseInt(process.env.OPENAI_CODEX_IMAGE_TIMEOUT_MS ?? "", 10) || 180_000;
-export const OPENAI_CODEX_MAX_RETRIES =
-	Math.max(0, Number.parseInt(process.env.OPENAI_CODEX_IMAGE_MAX_RETRIES ?? "", 10) || 2);
+/** Import-time snapshot, kept for re-exports; calls read `OPENAI_CODEX_IMAGE_MAX_RETRIES` live. */
+export const OPENAI_CODEX_MAX_RETRIES = retriesFromEnv("OPENAI_CODEX_IMAGE_MAX_RETRIES");
 
 /** POST one image request to Codex's OAuth-backed backend. `kind` selects the
- *  generations vs edits endpoint. Retries 429 + 5xx. The caller resolves the
+ *  generations vs edits endpoint. Retries 429/503 only. The caller resolves the
  *  OAuth token via getOpenAICodexAuth() (which refreshes when near expiry). */
 export async function callOpenAICodexImage(
 	auth: OpenAICodexAuth,
@@ -170,7 +172,7 @@ export async function callOpenAICodexImage(
 		body,
 		signal,
 		timeoutMs: OPENAI_CODEX_REQUEST_TIMEOUT_MS,
-		maxRetries: OPENAI_CODEX_MAX_RETRIES,
+		maxRetries: retriesFromEnv("OPENAI_CODEX_IMAGE_MAX_RETRIES"),
 		label: "OpenAI Codex image",
 		extractError: (parsedBody, status) => extractOpenAICodexError(parsedBody, status),
 	});

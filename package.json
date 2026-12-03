@@ -14,6 +14,7 @@
     "./retry": { "types": "./dist/retry.d.ts", "default": "./dist/retry.js" },
     "./catalogs": { "types": "./dist/catalogs.d.ts", "default": "./dist/catalogs.js" },
     "./auth": { "types": "./dist/auth.d.ts", "default": "./dist/auth.js" },
+    "./backends": { "types": "./dist/backends.d.ts", "default": "./dist/backends.js" },
     "./util": { "types": "./dist/util.d.ts", "default": "./dist/util.js" }
   },
   "scripts": {
@@ -22,7 +23,11 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
+  "dependencies": {
+    "proper-lockfile": "4.1.2"
+  },
   "devDependencies": {
+    "@types/proper-lockfile": "4.1.4",
     "@types/node": "^26.1.1",
     "typescript": "^5.7.2",
     "vitest": "^4.1.9"

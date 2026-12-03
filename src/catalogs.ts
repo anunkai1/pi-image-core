@@ -14,7 +14,7 @@
  * carries correct origin info.
  */
 
-import type { ImageSource } from "./override.js";
+import { KNOWN_SOURCES, type ImageSource } from "./override.js";
 
 /** A backend-agnostic catalog entry. The local catalog adds a `port` field. */
 export interface ImageModelEntry {
@@ -117,14 +117,46 @@ export function isOpenAICodexModel(id: string): boolean {
 }
 
 /**
- * Classify a bare model id into its backend. Used by the override-file
- * tagger (override.ts tagImageModelId) so the shared file carries correct
- * origin info. OpenRouter ids are vendor-prefixed (contain `/`), so they
- * never collide with the bare Venice/local ids. Unknown ids default to `venice` (legacy).
+ * Classify a BARE model id into its backend. Only a fallback for legacy
+ * untagged values: a tagged `<source>/<id>` carries its source and must be
+ * read with `parseImageModelRef`, never re-guessed from this function.
+ *
+ * Some ids exist in more than one catalogue (`gpt-image-2` is both a Venice
+ * and an OpenAI Codex model), so a bare id cannot identify a provider. Such
+ * ambiguous ids resolve to `venice`, the pre-tagging legacy default (the same
+ * default `imageModelSource` uses for a bare value). OpenRouter ids are
+ * vendor-prefixed (contain `/`) so they never collide. Unknown ids default to
+ * `venice`.
  */
 export function imageModelSourceFor(id: string): ImageSource {
 	if (isLocalModel(id)) return "local";
 	if (isOpenRouterModel(id)) return "openrouter";
-	if (isOpenAICodexModel(id)) return "openai-codex";
-	return "venice";
+	return "venice"; // Venice, ambiguous (e.g. gpt-image-2) and unknown ids
+}
+
+/** A model together with the provider it belongs to. */
+export interface ImageModelRef {
+	source: ImageSource;
+	modelId: string;
+}
+
+/**
+ * Parse a picker/override/`-m` value into `{ source, modelId }`. An explicit
+ * `<source>/` tag is authoritative (`openrouter/google/foo` → source
+ * `openrouter`, id `google/foo`); only an untagged value falls back to
+ * `imageModelSourceFor`.
+ */
+export function parseImageModelRef(value: string): ImageModelRef {
+	const v = value.trim();
+	const slash = v.indexOf("/");
+	if (slash > 0) {
+		const prefix = v.slice(0, slash) as ImageSource;
+		if (KNOWN_SOURCES.includes(prefix)) return { source: prefix, modelId: v.slice(slash + 1) };
+	}
+	return { source: imageModelSourceFor(v), modelId: v };
+}
+
+/** The source-tagged string form (`venice/gpt-image-2`) written to the override file. */
+export function formatImageModelRef(ref: ImageModelRef): string {
+	return `${ref.source}/${ref.modelId}`;
 }

@@ -107,3 +107,65 @@ describe("error extractors", () => {
 		expect(extractOpenAICodexError("plain", 429)).toBe("OpenAI Codex image API 429: plain");
 	});
 });
+
+describe("retry policy", () => {
+	const envKeys = ["VENICE_IMAGE_MAX_RETRIES", "OPENROUTER_IMAGE_MAX_RETRIES", "OPENAI_CODEX_IMAGE_MAX_RETRIES"];
+	afterEach(() => {
+		for (const k of envKeys) delete process.env[k];
+		delete (globalThis.fetch as unknown as Record<symbol, unknown>)?.[Symbol.for("acb.veniceKeyPool.fetch")];
+	});
+	const failing = (status: number) =>
+		(globalThis.fetch = vi.fn(async () => new Response("x", { status })) as unknown as typeof fetch);
+
+	it.each([
+		["VENICE_IMAGE_MAX_RETRIES", () => callVeniceImage("k", {}, undefined)],
+		["OPENROUTER_IMAGE_MAX_RETRIES", () => callOpenRouterImage("k", {}, undefined)],
+		["OPENAI_CODEX_IMAGE_MAX_RETRIES", () => callOpenAICodexImage({ access: "t" }, "generate", {}, undefined)],
+	])("%s=0 means exactly one attempt on 429", async (env, call) => {
+		process.env[env] = "0";
+		failing(429);
+		await expect(call()).rejects.toThrow(/429/);
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it("honours a non-default count and defaults to 2 when unset or garbage", async () => {
+		process.env.VENICE_IMAGE_MAX_RETRIES = "1";
+		failing(429);
+		await expect(callVeniceImage("k", {}, undefined)).rejects.toThrow();
+		expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+		process.env.VENICE_IMAGE_MAX_RETRIES = "banana";
+		failing(429);
+		await expect(callVeniceImage("k", {}, undefined)).rejects.toThrow();
+		expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([500, 502, 504])("never replays an ambiguous %i on a paid POST", async (status) => {
+		failing(status);
+		await expect(callOpenAICodexImage({ access: "t" }, "generate", {}, undefined)).rejects.toThrow(String(status));
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+		failing(status);
+		await expect(callOpenRouterImage("k", {}, undefined)).rejects.toThrow();
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it("still retries 503 (provider refused before generating)", async () => {
+		let n = 0;
+		globalThis.fetch = vi.fn(async () =>
+			++n < 2 ? new Response("busy", { status: 503 }) : new Response(JSON.stringify({ images: ["a"] }), { status: 200 }),
+		) as unknown as typeof fetch;
+		expect((await callVeniceImage("k", {}, undefined)).images).toEqual(["a"]);
+		expect(n).toBe(2);
+	});
+
+	it("does not stack 429 retries on top of ACB's venice-key-pool, which already tried every key", async () => {
+		failing(429);
+		(globalThis.fetch as unknown as Record<symbol, unknown>)[Symbol.for("acb.veniceKeyPool.fetch")] = true;
+		await expect(callVeniceImage("k", {}, undefined)).rejects.toThrow(/429/);
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+		// Other backends are unaffected by the Venice pool.
+		failing(429);
+		(globalThis.fetch as unknown as Record<symbol, unknown>)[Symbol.for("acb.veniceKeyPool.fetch")] = true;
+		await expect(callOpenRouterImage("k", {}, undefined)).rejects.toThrow();
+		expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+	});
+});

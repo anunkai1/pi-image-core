@@ -10,6 +10,10 @@ import {
 	formatCost,
 	imageModelSource,
 	imageModelSourceFor,
+	formatImageModelRef,
+	parseImageModelRef,
+	persistImageModelOverride,
+	imageModelOverrideFile,
 	persistImage,
 	resolveFormat,
 	resolveModel,
@@ -180,7 +184,8 @@ describe("source tagging", () => {
 		});
 		expect(imageModelSourceFor("muse-image")).toBe("venice");
 		expect(imageModelSourceFor("google/gemini-3-pro-image")).toBe("openrouter");
-		expect(imageModelSourceFor("gpt-image-2")).toBe("openai-codex"); // codex catalog has it
+		// In both the Venice and Codex catalogues: a bare id is ambiguous -> legacy venice.
+		expect(imageModelSourceFor("gpt-image-2")).toBe("venice");
 		expect(imageModelSourceFor("some-unknown-model")).toBe("venice"); // legacy default
 	});
 	it("tags a bare id using the classifier", () => {
@@ -284,6 +289,64 @@ describe("withUploadStorageQuota (shared export)", () => {
 			expect(await mod.withUploadStorageQuota("/nonexistent", 10, async () => "ok")).toBe("ok");
 		} finally {
 			if (prev !== undefined) process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES = prev;
+		}
+	});
+});
+
+describe("provider-qualified model refs (gpt-image-2 exists in two catalogues)", () => {
+	it("keeps the explicit source of a colliding id", () => {
+		expect(parseImageModelRef("venice/gpt-image-2")).toEqual({ source: "venice", modelId: "gpt-image-2" });
+		expect(parseImageModelRef("openai-codex/gpt-image-2")).toEqual({ source: "openai-codex", modelId: "gpt-image-2" });
+		expect(formatImageModelRef({ source: "venice", modelId: "gpt-image-2" })).toBe("venice/gpt-image-2");
+	});
+	it("splits on the first slash so OpenRouter ids survive", () => {
+		expect(parseImageModelRef("openrouter/google/gemini-3-pro-image")).toEqual({
+			source: "openrouter",
+			modelId: "google/gemini-3-pro-image",
+		});
+		// A vendor prefix that is not a source tag is part of the id.
+		expect(parseImageModelRef("google/gemini-3-pro-image")).toEqual({
+			source: "openrouter",
+			modelId: "google/gemini-3-pro-image",
+		});
+	});
+	it("only guesses for untagged legacy values", () => {
+		expect(parseImageModelRef("qwen-image-2.1-local").source).toBe("local");
+		expect(parseImageModelRef("gpt-image-2")).toEqual({ source: "venice", modelId: "gpt-image-2" });
+	});
+});
+
+describe("persistImageModelOverride", () => {
+	it("uses a unique temp file per write and leaves none behind", async () => {
+		const { readdirSync, readFileSync } = await import("node:fs");
+		const writes = Array.from({ length: 20 }, (_, i) => () => persistImageModelOverride(`venice/m${i}`));
+		await Promise.all(writes.map((w) => Promise.resolve().then(w)));
+		const file = imageModelOverrideFile();
+		expect(readFileSync(file, "utf8")).toMatch(/^venice\/m\d+\n$/);
+		expect(readdirSync(join(file, ".."))).toEqual(["image-model"]);
+	});
+	it("does not reuse a fixed `<file>.tmp` name", async () => {
+		const { mkdirSync, writeFileSync, readFileSync } = await import("node:fs");
+		const file = imageModelOverrideFile();
+		mkdirSync(join(file, ".."), { recursive: true });
+		writeFileSync(`${file}.tmp`, "someone else's in-flight write");
+		persistImageModelOverride("venice/x");
+		expect(readFileSync(`${file}.tmp`, "utf8")).toBe("someone else's in-flight write");
+	});
+});
+
+describe("package.json exports", () => {
+	it("exposes every src module as a subpath (no drift behind added modules)", async () => {
+		const { readdirSync, readFileSync } = await import("node:fs");
+		const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf8"));
+		const modules = readdirSync(join(__dirname, "..", "src"))
+			.filter((f) => f.endsWith(".ts") && f !== "index.ts")
+			.map((f) => f.replace(/\.ts$/, ""));
+		for (const m of modules) {
+			expect(pkg.exports[`./${m}`], `./${m}`).toEqual({
+				types: `./dist/${m}.d.ts`,
+				default: `./dist/${m}.js`,
+			});
 		}
 	});
 });

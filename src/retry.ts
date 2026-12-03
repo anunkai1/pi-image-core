@@ -10,9 +10,43 @@
  *     mid-backoff
  *   - a hard per-attempt timeout via AbortSignal.timeout, combined with the
  *     caller's signal via AbortSignal.any
- *   - retries 429 + 5xx with exponential backoff (500ms → 1s → 2s, …)
+ *   - retries ONLY statuses where the provider refused before generating
+ *     (default 429 + 503) with exponential backoff (500ms → 1s → 2s, …).
+ *     500/502/504 are ambiguous (the upstream may have accepted and billed the
+ *     job before the gateway failed), and these POSTs are paid and not
+ *     idempotent, so they are surfaced instead of replayed. Same rule as
+ *     pi-venice-video's queue POST.
  *   - network errors are NOT retried (a hang retried is still a hang)
+ *   - `maxRetries` of 0 means exactly one attempt
+ *
+ * Interaction with ACB's venice-key-pool: that extension patches global
+ * `fetch` so ONE call already tries every pooled key on 401/402/403/429. A 429
+ * that reaches this loop means every key refused, so retrying would re-walk the
+ * whole pool (retries × keys requests). `callVeniceImage` therefore disables
+ * retries when the pool's fetch patch is installed (see `retriesFor`).
  */
+
+/** Statuses retried by default: rate-limit and "unavailable", never ambiguous 500/502/504. */
+export const DEFAULT_RETRY_STATUSES: readonly number[] = [429, 503];
+
+/**
+ * Read a retry count from an env var at CALL time. Unset/blank/garbage falls
+ * back to `defaultValue`; `0` is valid and means "no retries"; negatives clamp to 0.
+ */
+export function retriesFromEnv(envVar: string, defaultValue = 2): number {
+	const raw = process.env[envVar]?.trim();
+	if (!raw) return defaultValue;
+	const n = Number(raw);
+	return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : defaultValue;
+}
+
+/** Marker ACB's venice-key-pool sets on the fetch it installs. */
+const VENICE_KEY_POOL_MARKER = Symbol.for("acb.veniceKeyPool.fetch");
+
+/** True when ACB's venice-key-pool wraps global fetch (it already fails over across keys). */
+export function veniceKeyPoolActive(): boolean {
+	return (globalThis.fetch as unknown as Record<symbol, unknown>)[VENICE_KEY_POOL_MARKER] === true;
+}
 
 /** Sleep that aborts early if the caller signal fires, so cancelling a
  *  backoff wait between retries doesn't stall for the full delay. */
@@ -49,6 +83,8 @@ export interface CallImageApiOptions {
 	signal: AbortSignal | undefined;
 	timeoutMs: number;
 	maxRetries: number;
+	/** HTTP statuses worth replaying. Default `DEFAULT_RETRY_STATUSES`. */
+	retryStatuses?: readonly number[];
 	/** Turn a non-OK response body into a human-readable error message. */
 	extractError: (body: unknown, status: number) => string;
 	/** Label for the thrown network-error message, e.g. "Venice image". */
@@ -68,6 +104,7 @@ export async function callImageApi<T>(opts: CallImageApiOptions): Promise<T> {
 		signal,
 		timeoutMs,
 		maxRetries,
+		retryStatuses = DEFAULT_RETRY_STATUSES,
 		extractError,
 		label,
 	} = opts;
@@ -101,7 +138,7 @@ export async function callImageApi<T>(opts: CallImageApiOptions): Promise<T> {
 			/* keep as raw text */
 		}
 		lastError = new Error(extractError(parsed, res.status));
-		if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
+		if (retryStatuses.includes(res.status) && attempt < maxRetries) {
 			await sleep(500 * 2 ** attempt, signal);
 			continue;
 		}

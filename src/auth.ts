@@ -15,14 +15,20 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { mkdir, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import lockfile from "proper-lockfile";
 
-/** Read VENICE_API_KEY at call time. Undefined if unset. */
+/**
+ * Read the Venice API key at call time: $VENICE_API_KEY first (ACB injects
+ * it), then ~/.pi/agent/auth.json's `venice` entry — the same lookup order as
+ * getOpenRouterKey and where standalone pi keeps provider keys. Undefined if
+ * neither is set.
+ */
 export function getVeniceKey(): string | undefined {
-	const k = process.env.VENICE_API_KEY?.trim();
-	return k && k.length > 0 ? k : undefined;
+	const env = process.env.VENICE_API_KEY?.trim();
+	if (env && env.length > 0) return env;
+	return readAuthEntry("venice");
 }
 
 /**
@@ -57,6 +63,19 @@ export function authFilePath(): string {
 	return join(process.env.HOME ?? homedir(), ".pi", "agent", "auth.json");
 }
 
+/**
+ * Resolve a pi `api_key` value the way pi's AuthStorage does for the forms we
+ * can honour without a shell: a literal, or a whole-value `$NAME` / `${NAME}`
+ * environment reference. A `!command` value is not executed here (undefined).
+ */
+function resolveKeyValue(raw: string): string | undefined {
+	const value = raw.trim();
+	if (value.length === 0 || value.startsWith("!")) return undefined;
+	const ref = value.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/);
+	if (ref) return process.env[ref[1] ?? ref[2]]?.trim() || undefined;
+	return value;
+}
+
 /** Read one provider's `key` (or bare string) out of auth.json, or undefined. */
 function readAuthEntry(provider: string): string | undefined {
 	try {
@@ -64,9 +83,9 @@ function readAuthEntry(provider: string): string | undefined {
 		if (!existsSync(file)) return undefined;
 		const auth = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
 		const entry = auth[provider];
-		if (typeof entry === "string") return entry;
+		if (typeof entry === "string") return resolveKeyValue(entry);
 		const key = (entry as { key?: unknown } | undefined)?.key;
-		return typeof key === "string" && key.length > 0 ? key : undefined;
+		return typeof key === "string" ? resolveKeyValue(key) : undefined;
 	} catch {
 		return undefined;
 	}
@@ -84,9 +103,10 @@ export async function getOpenAICodexAuth(): Promise<OpenAICodexAuth | undefined>
 	if (!initial.refresh || (initial.expires ?? 0) > Date.now() + 60_000) return initial;
 
 	// Refresh tokens rotate. Serialize the re-check + network refresh + merge
-	// across every pi process using the same auth store, not merely this Node
-	// instance. The second waiter observes the first waiter's fresh token and
-	// avoids issuing a now-invalid duplicate refresh.
+	// with the SAME lock pi's AuthStorage takes (proper-lockfile on auth.json),
+	// so pi itself and every other process wait for each other. The second
+	// waiter observes the first waiter's fresh token and avoids a duplicate,
+	// now-invalid refresh.
 	return withAuthFileLock(authFilePath(), async () => {
 		const latest = codexEntry(readAuthFile());
 		if (!latest) return undefined;
@@ -98,8 +118,12 @@ export async function getOpenAICodexAuth(): Promise<OpenAICodexAuth | undefined>
 		const currentAuth = readAuthFile();
 		if (!currentAuth) return { ...latest, ...refreshed };
 		const currentEntry = currentAuth["openai-codex"] as Record<string, unknown> | undefined;
+		// A writer that ignores the lock may have logged in / rotated meanwhile.
+		// Never overwrite that newer credential with our older in-flight result.
+		if (currentEntry?.refresh !== latest.refresh) return codexEntry(currentAuth);
 		currentAuth["openai-codex"] = { ...currentEntry, ...refreshed };
-		writeAuthFile(currentAuth);
+		// pi writes auth.json in place (not rename) under this lock; do the same.
+		writeAuthFile(currentAuth, authFilePath(), "in-place");
 		return {
 			access: refreshed.access,
 			refresh: refreshed.refresh,
@@ -186,48 +210,71 @@ function readAuthFile(file = authFilePath()): Record<string, unknown> | null {
 	}
 }
 
-const AUTH_LOCK_STALE_MS = 2 * 60_000;
+// Same parameters as pi's AuthStorage (auth-storage.js acquireLockAsync).
+const AUTH_LOCK_STALE_MS = 30_000;
 const AUTH_LOCK_WAIT_MS = 30_000;
 
+/**
+ * Run `fn` holding `proper-lockfile`'s lock on `file`. For pi's auth.json this
+ * is exactly pi's own lock (`<resolved auth.json>.lock`, 30s stale), so pi and
+ * this package exclude each other; pi-image-core pins the same
+ * proper-lockfile version as pi. For the Codex CLI's file it serialises our
+ * own processes.
+ */
 async function withAuthFileLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
-	const target = realpathSync(file);
-	const lockDir = `${target}.refresh-lock`;
 	const deadline = Date.now() + AUTH_LOCK_WAIT_MS;
+	let compromised: Error | undefined;
+	let release: () => Promise<void>;
 	while (true) {
 		try {
-			await mkdir(lockDir, { mode: 0o700 });
+			release = await lockfile.lock(file, {
+				retries: 0,
+				stale: AUTH_LOCK_STALE_MS,
+				onCompromised: (error) => {
+					compromised = error;
+				},
+			});
 			break;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			try {
-				const age = Date.now() - (await stat(lockDir)).mtimeMs;
-				if (age > AUTH_LOCK_STALE_MS) {
-					await rm(lockDir, { recursive: true, force: true });
-					continue;
+			if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || Date.now() >= deadline) {
+				if ((error as NodeJS.ErrnoException).code === "ELOCKED") {
+					throw new Error("timed out waiting for auth file lock");
 				}
-			} catch {
-				continue;
+				throw error;
 			}
-			if (Date.now() >= deadline) throw new Error("timed out waiting for auth refresh lock");
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			await new Promise((resolve) => setTimeout(resolve, 20 + Math.random() * 80));
 		}
 	}
 	try {
-		return await fn();
+		const result = await fn();
+		if (compromised) throw compromised;
+		return result;
 	} finally {
-		await rm(lockDir, { recursive: true, force: true });
+		await release().catch(() => {});
 	}
 }
 
-function writeAuthFile(auth: Record<string, unknown>, path = authFilePath()): void {
-	// auth.json is a symlink into the central secrets store on server2. Resolve
-	// it before atomic replacement so token refresh never replaces that symlink
-	// with a local, accidentally less-protected copy.
+/**
+ * auth.json is a symlink into the central secrets store on server2: resolve it
+ * so a write never replaces that symlink with a local, less-protected copy.
+ * `in-place` (pi's own protocol, used for pi's auth.json) rewrites the file
+ * under the lock; `atomic` (default, Codex CLI file) renames a temp file.
+ */
+function writeAuthFile(
+	auth: Record<string, unknown>,
+	path = authFilePath(),
+	mode: "atomic" | "in-place" = "atomic",
+): void {
 	const file = realpathSync(path);
+	const body = `${JSON.stringify(auth, null, 2)}\n`;
+	if (mode === "in-place") {
+		writeFileSync(file, body, { encoding: "utf8", mode: 0o600 });
+		return;
+	}
 	mkdirSync(dirname(file), { recursive: true });
 	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
 	try {
-		writeFileSync(tmp, `${JSON.stringify(auth, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+		writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
 		renameSync(tmp, file);
 	} finally {
 		rmSync(tmp, { force: true });
@@ -245,6 +292,8 @@ async function refreshOpenAICodexAuth(
 			refresh_token: refreshToken,
 			client_id: OPENAI_CODEX_OAUTH_CLIENT_ID,
 		}),
+		// Bounded: this runs while holding the auth-file lock.
+		signal: AbortSignal.timeout(20_000),
 	});
 	if (!res.ok) {
 		throw new Error(`OpenAI Codex token refresh failed (${res.status}); reconnect the Codex login.`);
